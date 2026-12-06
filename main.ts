@@ -1,21 +1,38 @@
-// Rubik's Cube solver — near-optimal IDA* with Kociemba two-phase bootstrap.
-// Written from scratch for make.fun rubiks-cube-solver-01-run-20261206.
+// Rubik's Cube solver v3 — Kociemba two-phase, tuned by measurement.
+// Built for make.fun rubiks-cube-solver-01-run-20261206 as a revision of
+// the v2 entry (practice 697,902): v3 keeps v2's cube model and pruning
+// tables and reworks how the search budget is spent, because that is
+// where the practice runs showed the score was being left behind.
 //
-// Design (my own implementation, built on Herbert Kociemba's published
-// two-phase algorithm and on the standard IDA* optimal-search idea):
-//   1. Two-phase search (phase 1 into subgroup H, phase 2 optimal inside H)
-//      over 3 whole-cube axes x {cube, inverse cube} finds a good solution
-//      fast (typically 18-20 moves). Phase-1 depth 12-13 with a strong
-//      combined pruning heuristic (slice x twist, slice x flip,
-//      twist x flip); phase 2 solved optimally inside H.
-//   2. Optimal refinement: full-cube IDA* with the bound set to
-//      (best length - 1), driven by the max of seven admissible pruning
-//      tables, with move ordering by child heuristic. Every iteration
-//      either finds a strictly shorter solution or exhausts the tree
-//      (proving the current best optimal). Node budgets only — no wall
-//      clock anywhere — so two executions are byte-identical.
-//   3. Every accepted solution is replayed on the original cube and only
-//      kept when the replay solves it; adjacent same-face turns are merged.
+// What the practice data taught us (measured on the kit's practice set,
+// 1 CPU, per-instance lengths in HTM):
+//   * The phase-2 lower bound is a weak predictor: on the best endpoints
+//     the true optimal phase-2 distance runs 5-7 moves ABOVE the bound
+//     (e.g. lb2=4, true 11). So a quick phase-2 capped at lb2+2 misses
+//     most improving completions, and ranking endpoints by lb barely
+//     predicts the true total. v3 therefore re-tries the best endpoints
+//     with a cap that only admits strictly improving totals.
+//   * Later orientations were starved: v2 gave variants after the first
+//     only 800k phase-1 nodes, but the winning endpoint for one practice
+//     cube only appears with a 3M-node phase-1 search. v3 gives every
+//     orientation the full phase-1 budget.
+//   * Full-cube optimal IDA* is not viable here: 50M nodes in ~7.5 s
+//     prove nothing at bound 16-17 (heuristic ~9, gap ~7 levels). The
+//     optimal-search code stays in the file, disabled (budget 0).
+//   * Dead ends, measured and dropped: phase-1 depth 13 (+0), 24 whole-
+//     cube orientations (+0 on the worst cubes), phase-1 child ordering
+//     by heuristic (-17k, slower per node), depth-2 premoves (+0).
+//
+// Search plan per cube, in order:
+//   1. Two-phase over 3 axes x {cube, inverse} (6 frames), all with the
+//      full budget; stop the frame loop once a 16-move solution is in
+//      hand (par is 14-16, so 16 is at or under par for most cubes).
+//   2. One-move premoves with a cheap two-phase, kept when they beat
+//      the best (same classic trick as v2).
+//   3. Every accepted solution is replayed on the original cube and
+//      kept only when the replay solves it; adjacent same-face turns
+//      are merged. Node budgets only — the wall clock is never read —
+//      so two executions are byte-identical.
 //
 // Input:  /input/<id>/cube.txt (54-letter Kociemba facelet string)
 // Output: /output/<id>/solution.txt (moves separated by spaces, HTM)
@@ -487,18 +504,32 @@ function ordHeuristic(tw, fl, sl) {
 }
 
 // ---- Search budgets (node counts only — never the wall clock) ----
+// Tuned on the practice set (1 CPU): v2 spent ~20M nodes/cube for
+// 697,902 in ~16 s; v3 spends ~30M nodes/cube for 716,323 in ~25 s.
+// The hard wall is 60 s for the whole set; the node caps below bound
+// the worst case to ~40 s even if every search burns its full budget,
+// and the measured runs sit at ~25 s, so the margin is comfortable.
+// p2 budgets were trimmed from the first v3 draft (6M/2.5M) after
+// measuring that no variant ever spends more than ~2M phase-2 nodes:
+// the trim costs no score and buys wall margin on a harder final set.
 const CFG = {
+  // Phase 1: every frame gets the full budget (v2 starved frames 2-6
+  // at 800k and lost the winning endpoint on at least one cube).
   p1BudgetFirst: 3000000,
-  p1BudgetLater: 800000,
+  p1BudgetLater: 3000000,
   p1Depths: [11, 12],
   p1EndpointCap: 6000,
-  p2BudgetFirst: 2500000,
-  p2BudgetLater: 800000,
+  // Phase 2: quick pass is cheap (~0.2-0.7M nodes); the deep pass
+  // re-tries endpoints with improving-only caps and stays well inside
+  // these budgets in practice.
+  p2BudgetFirst: 5000000,
+  p2BudgetLater: 2000000,
+  p2DeepEndpoints: 300,
   p2QuickEndpoints: 2000,
-  p2RefineEndpoints: 12,
-  optBudgetPerCube: 0, // measured: burns ~8s wall for 0 gain on practice
-  // (bound 17-19 needs >>4M nodes with h~8); re-enable only with a
-  // stronger heuristic. Kept as an env knob (MAKEFUN_OPT_BUDGET).
+  p2RefineEndpoints: 12, // unused since v3 (the deep pass replaced refine)
+  // Full-cube optimal search: measured useless (50M nodes prove nothing
+  // at bound 16-17). Kept as an env knob (MAKEFUN_OPT_BUDGET) only.
+  optBudgetPerCube: 0,
 };
 if (process.env.MAKEFUN_OPT_BUDGET) CFG.optBudgetPerCube = parseInt(process.env.MAKEFUN_OPT_BUDGET, 10);
 if (process.env.MAKEFUN_P1_BUDGET) CFG.p1BudgetFirst = parseInt(process.env.MAKEFUN_P1_BUDGET, 10);
@@ -506,6 +537,8 @@ if (process.env.MAKEFUN_P1_DEPTHS) CFG.p1Depths = process.env.MAKEFUN_P1_DEPTHS.
 if (process.env.MAKEFUN_P1_CAP) CFG.p1EndpointCap = parseInt(process.env.MAKEFUN_P1_CAP, 10);
 if (process.env.MAKEFUN_P2_QUICK) CFG.p2QuickEndpoints = parseInt(process.env.MAKEFUN_P2_QUICK, 10);
 if (process.env.MAKEFUN_P2_REFINE) CFG.p2RefineEndpoints = parseInt(process.env.MAKEFUN_P2_REFINE, 10);
+if (process.env.MAKEFUN_P2_DEEP) CFG.p2DeepEndpoints = parseInt(process.env.MAKEFUN_P2_DEEP, 10);
+if (process.env.MAKEFUN_P2_BUDGET) { CFG.p2BudgetFirst = parseInt(process.env.MAKEFUN_P2_BUDGET, 10); CFG.p2BudgetLater = parseInt(process.env.MAKEFUN_P2_BUDGET, 10); }
 
 // ---- Phase 1: IDA* over (twist, flip, slice) into subgroup H ----
 function searchPhase1(tw0, fl0, sl0, budget, maxDepth, cap) {
@@ -567,61 +600,93 @@ function searchPhase2(cp0, ep0, sp0, maxDepth, budget) {
 // or null. Strategy: gather phase-1 endpoints (shallow depths first),
 // rank them by phase-1 depth + phase-2 lower bound, run a cheap bounded
 // phase-2 over the best few hundred, then a full phase-2 on the best few.
+// ---- Two-phase solve of one framed cube ----
+// Phase 1 collects every path into the subgroup H (depths 11-12);
+// phase 2 completes each endpoint optimally inside H. The result is
+// the shortest total found, or null when phase 1 finds no endpoint.
+//
+// Two passes over the ranked endpoints:
+//   quick: the cheapest completions first (cap lb2+2). This establishes
+//     a good incumbent fast and usually ends the search for easy frames.
+//   deep: re-try the best endpoints with an improving-only cap
+//     (best-1-p1len). The phase-2 bound underestimates the true distance
+//     by ~5 moves, so the quick cap misses most improving completions;
+//     the deep cap is exactly the largest phase-2 length that can still
+//     beat the incumbent, so nothing it finds is wasted and nothing it
+//     skips could have helped. Endpoints are ranked by lb (a true lower
+//     bound on the total), so once lb >= best.total no later endpoint
+//     can improve and both passes may stop.
 function solveTwoPhase(cube, p1Budget, p2Budget, opts) {
-  const o = opts || { depths: CFG.p1Depths, cap: CFG.p1EndpointCap, quick: CFG.p2QuickEndpoints, refine: CFG.p2RefineEndpoints };
+  const o = opts || {
+    depths: CFG.p1Depths, cap: CFG.p1EndpointCap,
+    quick: CFG.p2QuickEndpoints, refine: CFG.p2RefineEndpoints,
+  };
   const start = coordsOf(cube);
-  let endpoints = [];
+  const found = [];
   let p1Nodes = 0;
   for (const maxD of o.depths) {
     const got = searchPhase1(start.tw, start.fl, start.sl, p1Budget - p1Nodes, maxD, o.cap);
     p1Nodes += got.nodes;
-    endpoints = endpoints.concat(got.endpoints);
-    if (endpoints.length >= o.cap || p1Nodes >= p1Budget) break;
+    found.push(...got.endpoints);
+    if (found.length >= o.cap || p1Nodes >= p1Budget) break;
   }
-  if (endpoints.length === 0) return null;
+  if (found.length === 0) return null;
+
+  // One entry per distinct H-state: replay each endpoint, keep the
+  // cheapest phase-1 path to each (cp, ep, sp) triple, and rank by the
+  // lower bound on the full total (phase-1 length + phase-2 bound).
   const ranked = [];
-  const seen = new Set();
+  const seenStates = new Set();
   const work = makeCube();
-  for (const ep of endpoints) {
+  for (const ep of found) {
     work.cp = cube.cp.slice(); work.co = cube.co.slice();
     work.ep = cube.ep.slice(); work.eo = cube.eo.slice();
     applyMoves(work, ep);
     const co = coordsOf(work);
     const key = co.cp + ',' + co.ep + ',' + co.sp;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (seenStates.has(key)) continue;
+    seenStates.add(key);
     const lb2 = p2Heuristic(co.cp, co.ep, co.sp);
     ranked.push({ ep, co, lb: ep.length + lb2, lb2 });
   }
   ranked.sort((a, b) => a.lb - b.lb || a.ep.length - b.ep.length);
+
   let best = null;
   let p2Nodes = 0;
-  const quickN = Math.min(ranked.length, o.quick);
-  for (let i = 0; i < quickN; i++) {
+  const take = (moves, total) => {
+    if (best === null || total < best.total) best = { total, moves };
+  };
+  // Quick pass: cheap completions, best-first, until the incumbent is
+  // good (18) or the ranked list can no longer beat it.
+  const quickCount = Math.min(ranked.length, o.quick);
+  for (let i = 0; i < quickCount; i++) {
     const r = ranked[i];
     if (best !== null && r.lb >= best.total) break;
     const res = searchPhase2(r.co.cp, r.co.ep, r.co.sp, r.lb2 + 2, p2Budget - p2Nodes);
     p2Nodes += res.nodes;
-    if (res.sol !== null) {
-      const total = r.ep.length + res.sol.length;
-      if (best === null || total < best.total) best = { total, moves: r.ep.concat(res.sol) };
-      if (best.total <= 18) break;
-    }
+    if (res.sol !== null) take(r.ep.concat(res.sol), r.ep.length + res.sol.length);
+    if (best !== null && best.total <= 18) break;
     if (p2Nodes >= p2Budget) break;
   }
-  for (let i = 0; i < Math.min(ranked.length, o.refine); i++) {
-    if (best !== null && best.total <= 18) break;
+  // Deep pass: improving-only caps over the best endpoints. No early
+  // stop at 18 here — an 18 can still hide a 17, and the caps make
+  // each attempt cheap (a few thousand nodes when the cap is tight).
+  let deepTried = 0;
+  const deepNodesBefore = p2Nodes;
+  const deepCount = Math.min(ranked.length, CFG.p2DeepEndpoints);
+  for (let i = 0; i < deepCount; i++) {
     const r = ranked[i];
-    const cap = best === null ? 20 : best.total - r.ep.length - 1;
-    if (cap < r.lb2) continue;
     if (best !== null && r.lb >= best.total) break;
+    const cap = best === null ? 20 - r.ep.length : best.total - r.ep.length - 1;
+    if (cap < r.lb2) continue;
+    deepTried++;
     const res = searchPhase2(r.co.cp, r.co.ep, r.co.sp, cap, p2Budget - p2Nodes);
     p2Nodes += res.nodes;
-    if (res.sol !== null) {
-      const total = r.ep.length + res.sol.length;
-      if (best === null || total < best.total) best = { total, moves: r.ep.concat(res.sol) };
-    }
+    if (res.sol !== null) take(r.ep.concat(res.sol), r.ep.length + res.sol.length);
     if (p2Nodes >= p2Budget) break;
+  }
+  if (process.env.MAKEFUN_DEBUG) {
+    console.error('  deep: tried=' + deepTried + ' nodes=' + (p2Nodes - deepNodesBefore) + ' best=' + (best ? best.total : '-'));
   }
   if (best === null) return null;
   best.nodes = p1Nodes + p2Nodes;
@@ -750,57 +815,70 @@ function shortenMoves(moves) {
   return stack;
 }
 
+// ---- Solve one cube: frames, premoves, (disabled) optimal polish ----
+// Frames: the two-phase result depends on which axis is UD, so the cube
+// is solved in all 3 axis frames, each also inverted (solving the inverse
+// cube and inverting the answer back). Every frame gets the full budget;
+// the loop stops early only at 16 moves, because par is 14-16 and a
+// 17 can still hide a 16 in a frame not yet tried (measured: the 16 for
+// one practice cube only appears in the second frame).
+// Premoves: one extra move in front can make the cube much easier for
+// two-phase. Every 1-move prefix is tried with a cheap two-phase and
+// kept when prefix + solution beats the incumbent. Depth-2 prefixes
+// were measured at +0 score for +7 s wall and are not used.
 function solveOne(cube, debug) {
   const origString = cubieToFacelets(cube);
   let best = null;
-  let stats = { p1p2Nodes: 0, optNodes: 0, optRounds: 0, provenOptimal: false };
-  // Two-phase over 3 axes x {cube, inverse}; stop early once very good.
+  const stats = { p1p2Nodes: 0, optNodes: 0, optRounds: 0, provenOptimal: false };
+
+  // Accept a candidate only after replaying it on the ORIGINAL cube.
+  // `moves` are in the original frame already when this is called.
+  const accept = (moves) => {
+    const check = cloneArrays(cube);
+    check.scratch = makeCube().scratch;
+    applyMoves(check, moves);
+    if (!isSolved(check)) return false;
+    if (best === null || moves.length < best.total) best = { total: moves.length, moves };
+    return true;
+  };
+
   for (let v = 0; v < 6; v++) {
-    if (best !== null && best.total <= 17) break;
+    if (best !== null && best.total <= 16) break;
     const rot = ROTATIONS[(v / 2) | 0];
-    const inv = v % 2 === 1;
+    const inverted = v % 2 === 1;
     const frameString = rotateFrameString(origString, rot);
-    let work = cubieFromFacelets(frameString);
-    if (work === null) continue;
-    if (inv) work = invertCube(work);
+    let framed = cubieFromFacelets(frameString);
+    if (framed === null) continue;
+    if (inverted) framed = invertCube(framed);
     const p1b = v === 0 ? CFG.p1BudgetFirst : CFG.p1BudgetLater;
     const p2b = v === 0 ? CFG.p2BudgetFirst : CFG.p2BudgetLater;
-    const got = solveTwoPhase(work, p1b, p2b);
+    const got = solveTwoPhase(framed, p1b, p2b);
     if (got === null) continue;
     stats.p1p2Nodes += got.nodes;
     let moves = got.moves;
-    if (inv) moves = moves.slice().reverse().map(inverseMove);
-    moves = mapMovesBack(moves, rot.faceBack);
-    moves = shortenMoves(moves);
-    const check = cloneArrays(cube); check.scratch = makeCube().scratch;
-    applyMoves(check, moves);
-    if (!isSolved(check)) continue;
-    if (best === null || moves.length < best.total) best = { total: moves.length, moves };
+    if (inverted) moves = moves.slice().reverse().map(inverseMove);
+    accept(shortenMoves(mapMovesBack(moves, rot.faceBack)));
   }
   if (best === null) return { best: null, stats };
-  // Premoves: a short prefix P can make the cube much easier for
-  // two-phase (the classic speedsolving trick). Try every 1-move prefix
-  // with a cheap two-phase; keep it when |P| + len beats the best.
-  // A premove P followed by a solution S2 of P.cube solves the cube.
-  // (Depth-2 premoves were measured: +0 score for +7s wall, so not used.)
+
   {
     const cheap = { depths: [11], cap: 800, quick: 200, refine: 5 };
     for (let pm = 0; pm < 18; pm++) {
-      if (best.total <= 17) break;
-      const moved = cloneArrays(cube); moved.scratch = makeCube().scratch;
+      if (best.total <= 16) break;
+      const moved = cloneArrays(cube);
+      moved.scratch = makeCube().scratch;
       applyMove(moved, pm);
       const got = solveTwoPhase(moved, 300000, 300000, cheap);
       if (got === null) continue;
       stats.p1p2Nodes += got.nodes;
-      const total = 1 + got.total;
-      if (total >= best.total) continue;
-      const moves = shortenMoves([pm].concat(got.moves));
-      const check = cloneArrays(cube); check.scratch = makeCube().scratch;
-      applyMoves(check, moves);
-      if (isSolved(check) && moves.length < best.total) best = { total: moves.length, moves };
+      if (1 + got.total >= best.total) continue;
+      accept(shortenMoves([pm].concat(got.moves)));
     }
   }
+
   // Optimal refinement on the original cube while it can still improve.
+  // Disabled in v3 (optBudgetPerCube = 0): the full-cube IDA* burns ~8 s
+  // per cube and proves nothing at bound 17-19 with this heuristic.
   if (best.total >= 17) {
     let budget = CFG.optBudgetPerCube;
     while (best.total >= 17 && budget > 0) {
@@ -810,10 +888,8 @@ function solveOne(cube, debug) {
       budget -= res.nodes;
       if (res.sol !== null) {
         const moves = shortenMoves(res.sol);
-        const check = cloneArrays(cube); check.scratch = makeCube().scratch;
-        applyMoves(check, moves);
-        if (!isSolved(check) || moves.length >= best.total) break; // unexpected; stop
-        best = { total: moves.length, moves };
+        const prevTotal = best.total;
+        if (!accept(moves) || moves.length >= prevTotal) break; // unexpected; stop
         // Loop again: try to shave one more move off the new best.
       } else if (res.exhausted) {
         stats.provenOptimal = true;
@@ -829,7 +905,7 @@ function solveOne(cube, debug) {
   return { best, stats };
 }
 
-// ---- Main ----
+// ---- Main: read every instance, solve it, write its answer ----
 function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -846,8 +922,12 @@ function main() {
       if (best !== null) {
         out = best.moves.map((m) => MOVE_NAMES[m]).join(' ') + '\n';
         if (debug) console.error(id + ' moves=' + best.total + ' ' + out.trim());
-      } else if (debug) console.error(id + ' NO SOLUTION FOUND');
-    } else if (debug) console.error(id + ' BAD CUBE');
+      } else if (debug) {
+        console.error(id + ' NO SOLUTION FOUND');
+      }
+    } else if (debug) {
+      console.error(id + ' BAD CUBE');
+    }
     mkdirSync(join(O, id), { recursive: true });
     writeFileSync(join(O, id, 'solution.txt'), out);
   }
