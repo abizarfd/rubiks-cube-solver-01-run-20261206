@@ -491,15 +491,21 @@ const CFG = {
   p1BudgetFirst: 3000000,
   p1BudgetLater: 800000,
   p1Depths: [11, 12],
-  p1EndpointCap: 3000,
+  p1EndpointCap: 6000,
   p2BudgetFirst: 2500000,
   p2BudgetLater: 800000,
-  p2QuickEndpoints: 500,
+  p2QuickEndpoints: 2000,
   p2RefineEndpoints: 12,
-  optBudgetPerCube: 4000000,
+  optBudgetPerCube: 0, // measured: burns ~8s wall for 0 gain on practice
+  // (bound 17-19 needs >>4M nodes with h~8); re-enable only with a
+  // stronger heuristic. Kept as an env knob (MAKEFUN_OPT_BUDGET).
 };
 if (process.env.MAKEFUN_OPT_BUDGET) CFG.optBudgetPerCube = parseInt(process.env.MAKEFUN_OPT_BUDGET, 10);
 if (process.env.MAKEFUN_P1_BUDGET) CFG.p1BudgetFirst = parseInt(process.env.MAKEFUN_P1_BUDGET, 10);
+if (process.env.MAKEFUN_P1_DEPTHS) CFG.p1Depths = process.env.MAKEFUN_P1_DEPTHS.split(',').map((x) => parseInt(x, 10));
+if (process.env.MAKEFUN_P1_CAP) CFG.p1EndpointCap = parseInt(process.env.MAKEFUN_P1_CAP, 10);
+if (process.env.MAKEFUN_P2_QUICK) CFG.p2QuickEndpoints = parseInt(process.env.MAKEFUN_P2_QUICK, 10);
+if (process.env.MAKEFUN_P2_REFINE) CFG.p2RefineEndpoints = parseInt(process.env.MAKEFUN_P2_REFINE, 10);
 
 // ---- Phase 1: IDA* over (twist, flip, slice) into subgroup H ----
 function searchPhase1(tw0, fl0, sl0, budget, maxDepth, cap) {
@@ -561,15 +567,16 @@ function searchPhase2(cp0, ep0, sp0, maxDepth, budget) {
 // or null. Strategy: gather phase-1 endpoints (shallow depths first),
 // rank them by phase-1 depth + phase-2 lower bound, run a cheap bounded
 // phase-2 over the best few hundred, then a full phase-2 on the best few.
-function solveTwoPhase(cube, p1Budget, p2Budget) {
+function solveTwoPhase(cube, p1Budget, p2Budget, opts) {
+  const o = opts || { depths: CFG.p1Depths, cap: CFG.p1EndpointCap, quick: CFG.p2QuickEndpoints, refine: CFG.p2RefineEndpoints };
   const start = coordsOf(cube);
   let endpoints = [];
   let p1Nodes = 0;
-  for (const maxD of CFG.p1Depths) {
-    const got = searchPhase1(start.tw, start.fl, start.sl, p1Budget - p1Nodes, maxD, CFG.p1EndpointCap);
+  for (const maxD of o.depths) {
+    const got = searchPhase1(start.tw, start.fl, start.sl, p1Budget - p1Nodes, maxD, o.cap);
     p1Nodes += got.nodes;
     endpoints = endpoints.concat(got.endpoints);
-    if (endpoints.length >= CFG.p1EndpointCap || p1Nodes >= p1Budget) break;
+    if (endpoints.length >= o.cap || p1Nodes >= p1Budget) break;
   }
   if (endpoints.length === 0) return null;
   const ranked = [];
@@ -589,7 +596,7 @@ function solveTwoPhase(cube, p1Budget, p2Budget) {
   ranked.sort((a, b) => a.lb - b.lb || a.ep.length - b.ep.length);
   let best = null;
   let p2Nodes = 0;
-  const quickN = Math.min(ranked.length, CFG.p2QuickEndpoints);
+  const quickN = Math.min(ranked.length, o.quick);
   for (let i = 0; i < quickN; i++) {
     const r = ranked[i];
     if (best !== null && r.lb >= best.total) break;
@@ -602,7 +609,7 @@ function solveTwoPhase(cube, p1Budget, p2Budget) {
     }
     if (p2Nodes >= p2Budget) break;
   }
-  for (let i = 0; i < Math.min(ranked.length, CFG.p2RefineEndpoints); i++) {
+  for (let i = 0; i < Math.min(ranked.length, o.refine); i++) {
     if (best !== null && best.total <= 18) break;
     const r = ranked[i];
     const cap = best === null ? 20 : best.total - r.ep.length - 1;
@@ -771,6 +778,28 @@ function solveOne(cube, debug) {
     if (best === null || moves.length < best.total) best = { total: moves.length, moves };
   }
   if (best === null) return { best: null, stats };
+  // Premoves: a short prefix P can make the cube much easier for
+  // two-phase (the classic speedsolving trick). Try every 1-move prefix
+  // with a cheap two-phase; keep it when |P| + len beats the best.
+  // A premove P followed by a solution S2 of P.cube solves the cube.
+  // (Depth-2 premoves were measured: +0 score for +7s wall, so not used.)
+  {
+    const cheap = { depths: [11], cap: 800, quick: 200, refine: 5 };
+    for (let pm = 0; pm < 18; pm++) {
+      if (best.total <= 17) break;
+      const moved = cloneArrays(cube); moved.scratch = makeCube().scratch;
+      applyMove(moved, pm);
+      const got = solveTwoPhase(moved, 300000, 300000, cheap);
+      if (got === null) continue;
+      stats.p1p2Nodes += got.nodes;
+      const total = 1 + got.total;
+      if (total >= best.total) continue;
+      const moves = shortenMoves([pm].concat(got.moves));
+      const check = cloneArrays(cube); check.scratch = makeCube().scratch;
+      applyMoves(check, moves);
+      if (isSolved(check) && moves.length < best.total) best = { total: moves.length, moves };
+    }
+  }
   // Optimal refinement on the original cube while it can still improve.
   if (best.total >= 17) {
     let budget = CFG.optBudgetPerCube;
